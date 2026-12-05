@@ -1,3 +1,5 @@
+> **这是 [anglee0323/agy-bridge](https://github.com/anglee0323/agy-bridge) 的分支**，加了 Linux/Termux 账号池和 SillyTavern（酒馆）RP 文件流、记忆插件总结支持。用法见 [docs/SILLYTAVERN-TERMUX.md](docs/SILLYTAVERN-TERMUX.md)。原项目 MIT 协议，版权归原作者。
+
 # agy-bridge
 
 把本机已登录的 Google Antigravity CLI（`agy`）包成本地接口，同时说 OpenAI Chat Completions、Anthropic Messages 和 OpenAI Responses，让 Pi、Claude Code、Codex、Amp、Magpie 这类客户端直接使用 `agy` 里的模型。可选的多账号池会在额度耗尽时自动换号。

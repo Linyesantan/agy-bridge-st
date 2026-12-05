@@ -18,6 +18,7 @@ import { prometheus } from "../lib/metrics.mjs";
 import { Output } from "../lib/output.mjs";
 import { ResponsesOutput, toChatBody as toResponsesBody } from "../lib/responses.mjs";
 import { Runtime } from "../lib/runtime.mjs";
+import { activityStore, beginJob, endJob, snapshot, subscribe } from "../lib/activity.mjs";
 import { BridgeError, log, mapError } from "../lib/util.mjs";
 
 const env = process.env;
@@ -45,6 +46,9 @@ const runtime = new Runtime({
   degradeRollover: env.AGY_BRIDGE_DEGRADE_ROLLOVER === "1",
   // 固定 MCP 端口：重启后休眠会话才能带着工具接回同一个端点；0 = 随机端口
   mcpPort: Number(env.AGY_BRIDGE_MCP_PORT ?? PORT + 1),
+  // 酒馆 RP 文件流模式目录与只读规则文件白名单（留空则关闭，保持原直通行为）
+  rpDir: env.AGY_BRIDGE_RP_DIR || undefined,
+  rpReadFiles: env.AGY_BRIDGE_RP_READ_FILES || undefined,
 });
 
 const ALLOWED_HOSTS = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`, `[::1]:${PORT}`]);
@@ -75,10 +79,62 @@ async function readJson(req, limit = 64 * 1024 * 1024) {
   }
 }
 
+// ----- 活动状态（酒馆状态扩展用）：只读，允许指定的本机页面跨域读取 -----
+const ACTIVITY_ORIGINS = new Set((env.AGY_BRIDGE_ACTIVITY_ORIGINS ?? "http://127.0.0.1:8000,http://localhost:8000").split(",").map((s) => s.trim()).filter(Boolean));
+
+async function tracked(endpoint, chat, out, signal) {
+  const job = beginJob({ endpoint, model: chat.model, stream: chat.stream === true });
+  try {
+    await activityStore.run(job, () => runtime.chat(chat, out, signal));
+    endJob(job, null, signal.aborted);
+  } catch (error) {
+    endJob(job, error, signal.aborted);
+    throw error;
+  }
+}
+
+function activityRoute(req, res, url) {
+  const origin = req.headers.origin;
+  const cors = {};
+  if (origin) {
+    if (!ACTIVITY_ORIGINS.has(origin)) return json(res, 403, { error: { message: "origin not allowed for activity" } });
+    Object.assign(cors, { "access-control-allow-origin": origin, vary: "Origin" });
+  } else if (TOKEN && req.headers.authorization !== `Bearer ${TOKEN}`) {
+    return json(res, 401, { error: { message: "invalid bridge token", code: "invalid_api_key" } });
+  }
+  if (req.method === "OPTIONS") {
+    res.writeHead(204, { ...cors, "access-control-allow-methods": "GET", "access-control-max-age": "600" });
+    return res.end();
+  }
+  if (req.method !== "GET") return json(res, 405, { error: { message: "GET only" } });
+  if (url.pathname === "/v1/activity") {
+    const body = JSON.stringify(snapshot());
+    res.writeHead(200, { ...cors, "content-type": "application/json", "cache-control": "no-store", "content-length": Buffer.byteLength(body) });
+    return res.end(body);
+  }
+  if (url.pathname === "/v1/activity/stream") {
+    res.writeHead(200, { ...cors, "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-store", connection: "keep-alive", "x-accel-buffering": "no" });
+    res.write(`event: snapshot\ndata: ${JSON.stringify(snapshot())}\n\n`);
+    const off = subscribe((job) => res.write(`event: job\ndata: ${JSON.stringify(job)}\n\n`));
+    const ka = setInterval(() => res.write(": ka\n\n"), 15_000);
+    const stop = () => { off(); clearInterval(ka); };
+    req.on("close", stop);
+    res.on("error", stop);
+    return;
+  }
+  return json(res, 404, { error: { message: `no route for ${req.method} ${url.pathname}` } });
+}
+
 const server = createServer(async (req, res) => {
-  const url = new URL(req.url ?? "/", `http://${HOST}`);
+  let url;
+  try {
+    url = new URL(req.url ?? "/", `http://${HOST}`);
+  } catch {
+    return json(res, 400, { error: { message: "invalid request URL" } });
+  }
   // DNS rebinding：Host 必须是回环地址；浏览器跨站请求一律带 Origin，直接拒绝
   if (!ALLOWED_HOSTS.has(String(req.headers.host ?? ""))) return json(res, 403, { error: { message: "forbidden host" } });
+  if (url.pathname === "/v1/activity" || url.pathname === "/v1/activity/stream") return activityRoute(req, res, url);
   if (req.headers.origin) return json(res, 403, { error: { message: "browser requests are not accepted" } });
   if (TOKEN && req.headers.authorization !== `Bearer ${TOKEN}`) return json(res, 401, { error: { message: "invalid bridge token", code: "invalid_api_key" } });
 
@@ -101,6 +157,26 @@ const server = createServer(async (req, res) => {
       return json(res, 200, { results });
     }
 
+    // 终端 agy-bridge-ui 打开前调用：休眠空闲会话并释放 .db 句柄，避免与本体 TUI 抢锁
+    if (req.method === "POST" && url.pathname === "/v1/sessions/park") {
+      const result = await runtime.parkIdleSessions();
+      return json(res, 200, result);
+    }
+
+    // 终端 agy-bridge-ui 手动 /new 或请求全新接管后登记：下一次酒馆老对话直接交给新 agy 接管
+    if (req.method === "POST" && url.pathname === "/v1/sessions/adopt") {
+      if (!String(req.headers["content-type"] ?? "").includes("application/json")) {
+        throw new BridgeError("BAD_REQUEST", "content-type must be application/json");
+      }
+      const body = await readJson(req, 16 * 1024);
+      return json(res, 200, runtime.adoptSession(body?.sessionId, { fresh: body?.fresh === true }));
+    }
+
+    // sy 菜单安全清理 ~/rp：在桥 RP 互斥锁内原子检查与清空，避免竞态
+    if (req.method === "POST" && url.pathname === "/v1/rp/clean") {
+      return json(res, 200, await runtime.cleanRpWorkspace());
+    }
+
     if (req.method === "GET" && url.pathname === "/v1/models") {
       if (!runtime.listModels().length) await runtime.warmup().catch(() => {});
       return json(res, 200, {
@@ -118,7 +194,7 @@ const server = createServer(async (req, res) => {
       const controller = new AbortController();
       res.on("close", () => { if (!out.ended) controller.abort(); });
       try {
-        await runtime.chat(body, out, controller.signal);
+        await tracked("chat", body, out, controller.signal);
       } catch (error) {
         const e = mapError(error);
         log(`chat failed: ${e.kind} ${e.message}`);
@@ -141,7 +217,7 @@ const server = createServer(async (req, res) => {
       const controller = new AbortController();
       res.on("close", () => { if (!out.ended) controller.abort(); });
       try {
-        await runtime.chat(chat, out, controller.signal);
+        await tracked("messages", chat, out, controller.signal);
       } catch (error) {
         const e = mapError(error);
         log(`messages failed: ${e.kind} ${e.message}`);
@@ -163,7 +239,7 @@ const server = createServer(async (req, res) => {
       const controller = new AbortController();
       res.on("close", () => { if (!out.ended) controller.abort(); });
       try {
-        await runtime.chat(chat, out, controller.signal);
+        await tracked("responses", chat, out, controller.signal);
       } catch (error) {
         const e = mapError(error);
         log(`responses failed: ${e.kind} ${e.message}`);

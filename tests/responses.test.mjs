@@ -179,3 +179,20 @@ test("a chunked invalid-output notice is held and then dropped", () => {
   assert.equal(classifyOutputLimitNotice("Model produced"), "hold");
   assert.equal(classifyOutputLimitNotice("Model produced a patch:"), "emit");
 });
+
+test("chunked upstream errors are held until runtime can classify the complete notice", () => {
+  for (const prefix of [
+    "⚠ API",
+    "⚠ API error (attempt",
+    "⚠ Individual quota",
+    "⚠ PERMISSION_DENIED",
+    "⚠ PERMISSION_DENIED (code",
+  ]) assert.equal(classifyOutputLimitNotice(prefix), "hold", prefix);
+
+  for (const complete of [
+    "⚠ API error (attempt 2)",
+    "⚠ Individual quota reached",
+    "⚠ PERMISSION_DENIED (code 403)",
+  ]) assert.equal(classifyOutputLimitNotice(complete), "emit", complete);
+  assert.equal(classifyOutputLimitNotice("Hello"), "emit");
+});

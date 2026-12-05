@@ -1,0 +1,22 @@
+#!/data/data/com.termux/files/usr/bin/sh
+set -eu
+export HOME=/data/data/com.termux/files/home
+cd "$(dirname "$0")/.."
+export PATH="$HOME/bin:$PREFIX/bin"
+export AGY_BIN="${AGY_BIN:-$HOME/bin/agy}"   # agy 可执行文件
+export AGY_BRIDGE_LINUX_ACCOUNTS="${AGY_BRIDGE_LINUX_ACCOUNTS:-default}"   # 逗号分隔的账号名
+export AGY_BRIDGE_PORT=8047 AGY_BRIDGE_MCP_PORT=8048 AGY_BRIDGE_MAX_SESSIONS=3
+export AGY_BRIDGE_PARKED_TTL_MS=900000 AGY_BRIDGE_QUOTA_REFRESH_MS=0
+export AGY_BRIDGE_CLIENT_SYSTEM_IN=user AGY_BRIDGE_MAX_UPSTREAM_RETRIES=2
+export AGY_BRIDGE_RP_SUMMARY_REGEX="${AGY_BRIDGE_RP_SUMMARY_REGEX:-summary必填}"   # 识别记忆插件总结请求的正则
+export AGY_BRIDGE_RP_DIR="$HOME/rp"
+export AGY_BRIDGE_RP_READ_FILES="${AGY_BRIDGE_RP_READ_FILES:-}"   # 可选：每轮先读的只读参考文件，逗号分隔
+export AGY_BRIDGE_SKILLS_DIR="$HOME/rp/.agents/skills"
+export AGY_BRIDGE_WORKSPACE="$AGY_BRIDGE_RP_DIR"
+mkdir -p "$AGY_BRIDGE_RP_DIR/tmp" "$HOME/.cache/agy-bridge"
+[ -f "$AGY_BRIDGE_RP_DIR/output.md" ] || : > "$AGY_BRIDGE_RP_DIR/output.md"
+tok="$(cat "$HOME/.local/share/agy-bridge/api_key")"
+[ -n "$tok" ] || { echo "agy-bridge-st: api_key is empty" >&2; exit 1; }
+export AGY_BRIDGE_TOKEN="$tok"
+printf '%s\n' "$$" > "$HOME/.cache/agy-bridge/st-bridge.pid"
+exec node bin/agy-bridge.mjs serve
